@@ -8,6 +8,8 @@ Usage:
     uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 """
 
+import gzip
+import json
 import os
 from pathlib import Path
 from typing import Annotated, Any, Dict
@@ -20,7 +22,7 @@ from starlette import status
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
 from models import RetrievalResponse, RunRetrievalResponse
-from elasticsearch import Elasticsearch
+from elasticsearch import Elasticsearch, helpers
 
 load_dotenv()
 
@@ -70,6 +72,71 @@ else:
     
 ES_INDEX_NAME = os.environ.get("INDEX_NAME", "products")
 ES_COLLECTION_PATH = os.environ.get("COLLECTION_PATH", "data/collection.trec")
+CATALOGUE_PATH = "data/product_catalogue_esci.jsonl"
+
+#analyzer + stemming
+settings = {
+    "analysis": {
+        "tokenizer": {
+            "my_tokenizer": {
+                "type": "pattern",
+                "pattern": "[\\W_]+"
+            }
+        },
+        "analyzer": {
+            "my_analyzer": {
+                "type": "custom",
+                "tokenizer": "my_tokenizer",
+                "filter": ["lowercase", "stop", "porter_stem"]
+            }
+        }
+    }
+}
+
+#fields
+mappings = {
+    "properties": {
+        "title": {"type": "text", "analyzer": "my_analyzer"},
+        "description": {"type": "text", "analyzer": "my_analyzer"},
+        "bullets": {"type": "text", "analyzer": "my_analyzer"},
+        "brand": {"type": "text", "analyzer": "my_analyzer"},
+        "color": {"type": "text", "analyzer": "my_analyzer"}
+    }
+}
+
+
+#one prod. per line for reading
+def get_products():
+    file = gzip.open(ES_COLLECTION_PATH, "rt", encoding="utf-8")
+    for line in file:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 2:
+            continue
+        doc_id = parts[0]
+        title = parts[1]
+        description = ""
+        if len(parts) > 2:
+            description = parts[2]
+        yield {"_index": ES_INDEX_NAME, "_id": doc_id, "title": title, "description": description}
+    file.close()
+
+
+#catalogue infos (trecid = doc_id)
+def get_catalogue():
+    file = open(CATALOGUE_PATH, encoding="utf-8")
+    for line in file:
+        product = json.loads(line)
+        yield {
+            "_op_type": "update",
+            "_index": ES_INDEX_NAME,
+            "_id": str(product["trecid"]),
+            "doc": {
+                "bullets": product["product_bullet_point"] or "",
+                "brand": product["product_brand"] or "",
+                "color": product["product_color_name"] or ""
+            }
+        }
+    file.close()
 
 
 @app.get("/", include_in_schema=False)
@@ -101,11 +168,21 @@ def index() -> PlainTextResponse:
             detail="Collection file not found. Check the COLLECTION_PATH environment variable.",
         )
 
-    # TODO: Implement the actual indexing logic here.
-    return PlainTextResponse(
-        "No documents indexed yet. Implement the indexing logic in the /index endpoint and change this message.",
-        status_code=status.HTTP_200_OK,
-    )
+    #delete index in case it exists
+    if es_client.indices.exists(index=ES_INDEX_NAME):
+        es_client.indices.delete(index=ES_INDEX_NAME)
+    es_client.indices.create(index=ES_INDEX_NAME, settings=settings, mappings=mappings)
+    print("index created")
+
+    #corpus
+    helpers.bulk(es_client, get_products())
+    print("step 1 done")
+
+    #catalogue
+    helpers.bulk(es_client, get_catalogue(), raise_on_error=False)
+    print("step 2 done")
+
+    return PlainTextResponse("Indexing done!", status_code=status.HTTP_200_OK)
 
 
 @app.get("/ranking", **config["endpoints"]["ranking"])
