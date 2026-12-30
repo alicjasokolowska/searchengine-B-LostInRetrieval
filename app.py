@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Any, Dict
 
+import numpy as np
 import uvicorn
 import yaml
 from dotenv import load_dotenv
@@ -23,6 +24,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 
 from models import RetrievalResponse, RunRetrievalResponse
 from elasticsearch import Elasticsearch, helpers
+from sentence_transformers import SentenceTransformer
 
 load_dotenv()
 
@@ -73,6 +75,11 @@ else:
 ES_INDEX_NAME = os.environ.get("INDEX_NAME", "products")
 ES_COLLECTION_PATH = os.environ.get("COLLECTION_PATH", "data/collection.trec")
 CATALOGUE_PATH = "data/product_catalogue_esci.jsonl"
+EMBEDDINGS_PATH = "data/embeddings.npy"
+DOCIDS_PATH = "data/docids.txt"
+
+#embedding model (load once)
+model = SentenceTransformer("all-MiniLM-L6-v2")
 
 #analyzer + stemming
 settings = {
@@ -100,7 +107,8 @@ mappings = {
         "description": {"type": "text", "analyzer": "my_analyzer"},
         "bullets": {"type": "text", "analyzer": "my_analyzer"},
         "brand": {"type": "text", "analyzer": "my_analyzer"},
-        "color": {"type": "text", "analyzer": "my_analyzer"}
+        "color": {"type": "text", "analyzer": "my_analyzer"},
+        "embedding": {"type": "dense_vector", "dims": 384, "index": True, "similarity": "cosine"}
     }
 }
 
@@ -139,6 +147,44 @@ def get_catalogue():
     file.close()
 
 
+#embeddings (computed in Google Colab, line x in docids.txt = row x in embeddings.npy)
+def get_embeddings():
+    vectors = np.load(EMBEDDINGS_PATH, mmap_mode="r")
+    file = open(DOCIDS_PATH, encoding="utf-8")
+    for row, line in enumerate(file):
+        yield {
+            "_op_type": "update",
+            "_index": ES_INDEX_NAME,
+            "_id": line.strip(),
+            "doc": {"embedding": vectors[row].tolist()}
+        }
+    file.close()
+
+
+#search 1: same words
+def lexical_search(query):
+    body = {"multi_match": {"query": query, "fields": ["title^3", "brand^2", "bullets", "description", "color"]}}
+    result = es_client.search(index=ES_INDEX_NAME, query=body, size=100, source=False)
+    return [hit["_id"] for hit in result["hits"]["hits"]]
+
+
+#search 2: same meaning
+def knn_search(query):
+    vector = model.encode(query, normalize_embeddings=True).tolist()
+    knn = {"field": "embedding", "query_vector": vector, "k": 100, "num_candidates": 500}
+    result = es_client.search(index=ES_INDEX_NAME, knn=knn, size=100, source=False)
+    return [hit["_id"] for hit in result["hits"]["hits"]]
+
+
+#merge both lists by rank: score = 1/(60 + rank)
+def rrf(list_a, list_b):
+    scores = {}
+    for results in (list_a, list_b):
+        for rank, doc_id in enumerate(results, start=1):
+            scores[doc_id] = scores.get(doc_id, 0) + 1 / (60 + rank)
+    return sorted(scores.items(), key=lambda x: x[1], reverse=True)
+
+
 @app.get("/", include_in_schema=False)
 def redirect_to_docs() -> RedirectResponse:
     """Redirects the root path to the Swagger UI."""
@@ -168,6 +214,9 @@ def index() -> PlainTextResponse:
             detail="Collection file not found. Check the COLLECTION_PATH environment variable.",
         )
 
+    if not os.path.exists(EMBEDDINGS_PATH) or not os.path.exists(DOCIDS_PATH):
+        raise HTTPException(status_code=404, detail="Embeddings not found in data/.")
+
     #delete index in case it exists
     if es_client.indices.exists(index=ES_INDEX_NAME):
         es_client.indices.delete(index=ES_INDEX_NAME)
@@ -181,6 +230,10 @@ def index() -> PlainTextResponse:
     #catalogue
     helpers.bulk(es_client, get_catalogue(), raise_on_error=False)
     print("step 2 done")
+
+    #embeddings
+    helpers.bulk(es_client.options(request_timeout=300), get_embeddings())
+    print("step 3 done")
 
     return PlainTextResponse("Indexing done!", status_code=status.HTTP_200_OK)
 
@@ -206,12 +259,17 @@ def retrieve(
     if not es_client.indices.exists(index=ES_INDEX_NAME):
         raise HTTPException(status_code=404, detail="Index not found.")
 
-    # TODO: Implement the actual search logic here.
-    results = []  # TODO: Replace with actual search results from Elasticsearch.
+    results = rrf(lexical_search(query), knn_search(query))
 
     if b_online:
-        return RetrievalResponse(itemlist=results, num_found=len(results))
-    return RunRetrievalResponse(doc_list=results)
+        doc_ids = [doc_id for doc_id, score in results]
+        return RetrievalResponse(itemlist=doc_ids, num_found=len(doc_ids))
+
+    #tiny minus per rank, so that no scores are equal
+    doc_list = []
+    for rank, (doc_id, score) in enumerate(results, start=1):
+        doc_list.append((doc_id, rank, score - rank * 0.000001))
+    return RunRetrievalResponse(doc_list=doc_list)
 
 
 if __name__ == "__main__":

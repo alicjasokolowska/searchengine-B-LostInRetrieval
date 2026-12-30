@@ -31,8 +31,12 @@ def load_queries(path: Path) -> List[Tuple[str, str]]:
         raise FileNotFoundError(f"Query file not found: {path}")
 
     queries = []
-    # TODO: Implement the logic to read the query file and populate the queries
-    # list.
+    #only dev queries (query ids that are in the qrels)
+    dev_ids = set(line.split()[0] for line in open("data/product-search-dev.qrels"))
+    for line in open(path, encoding="utf-8"):
+        query_id, query = line.rstrip("\n").split("\t", 1)
+        if query_id in dev_ids:
+            queries.append((query_id, query))
     return queries
 
 
@@ -63,9 +67,10 @@ def write_run_file(
         run_tag: Name of this run, without whitespace.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    # TODO: Implement the logic to write the run file in the TREC format.
-    # Reminder: Each line should follow the format:
-    # <query_id> Q0 <doc_id> <rank> <score> <run_tag>
+    with open(path, "w", encoding="utf-8") as file:
+        for query_id, results in queries_results.items():
+            for doc_id, rank, score in results:
+                file.write(f"{query_id} Q0 {doc_id} {rank} {score:.8f} {run_tag}\n")
 
 
 def parse_arguments() -> argparse.Namespace:
