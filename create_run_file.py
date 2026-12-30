@@ -35,7 +35,7 @@ def load_queries(path: Path) -> List[Tuple[str, str]]:
     dev_ids = set(line.split()[0] for line in open("data/product-search-dev.qrels"))
     for line in open(path, encoding="utf-8"):
         query_id, query = line.rstrip("\n").split("\t", 1)
-        if query_id in dev_ids:
+        if query_id in dev_ids and query.strip():
             queries.append((query_id, query))
     return queries
 
